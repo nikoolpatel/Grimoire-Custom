@@ -1,0 +1,58 @@
+#!/bin/sh
+# Stands in for the Grimoire binary in tests/launcher_check.sh, which copies it over
+# app/grimoire after the unpack. Records how it was started and its pid ($SHIM_STATE/grimoire.pid),
+# then by FAKE_MODE:
+#   normal (default)  draws (writes the fake framebuffer), beats once, exits after a moment
+#   slow              the first frame after 3 s, then a beat every 2 s; exits after about 7 s
+#   hang              never beats (no first frame)
+#   stale             beats once, then never again
+#   update            draws and beats as normal, then asks for an update (Settings > Updates' Update
+#                     now: the request file the launcher named) and exits
+# A hang or stale one is stuck the way a real Grimoire can be: its TERM handler only sets its
+# quit flag, so it notes the TERM and runs on until it is KILLed (or for a minute at most, should
+# the test go wrong).
+# FAKE_EXIT_STATE: the power state to leave behind (the Kindle locked while Grimoire ran).
+echo "grimoire root=$GRIMOIRE_ROOT awesome_stopped=$GRIMOIRE_AWESOME_STOPPED" >>"${SHIM_LOG:?}"
+# The host a hosted launcher named (koreader), or nothing; and whether it passed on a page to
+# annotate (1), or nothing.
+echo "grimoire host=${GRIMOIRE_HOST:-}" >>"$SHIM_LOG"
+echo "grimoire annotate=${GRIMOIRE_ANNOTATE:-}" >>"$SHIM_LOG"
+echo "grimoire book=${GRIMOIRE_BOOK:-}" >>"$SHIM_LOG"
+# The locale it inherits (KOReader's LC_ALL must not reach it).
+echo "grimoire lc_all=${LC_ALL-(unset)} lang=${LANG-(unset)}" >>"$SHIM_LOG"
+# The passcode note the launcher passed, and whether the passcode is set while Grimoire runs.
+if [ -e "${GRIMOIRE_SYSROOT:?}/var/local/system/userpasswdenabled" ]; then flag=on; else flag=off; fi
+echo "grimoire passcode note=${GRIMOIRE_PASSCODE:-} flag=$flag" >>"$SHIM_LOG"
+# The launcher's Grimoire-runs flag for the USB file connection, as Grimoire finds it.
+echo "grimoire running=$(cat "$GRIMOIRE_ROOT/.running" 2>/dev/null)" >>"$SHIM_LOG"
+echo $$ >"${SHIM_STATE:?}/grimoire.pid"
+beat() { : >"${GRIMOIRE_TMP:?}/grimoire.alive"; }
+case "${FAKE_MODE:-normal}" in
+hang | stale)
+    [ "$FAKE_MODE" = stale ] && beat
+    trap 'echo "grimoire caught TERM, runs on" >>"$SHIM_LOG"' TERM
+    n=0
+    while [ $n -lt 300 ]; do
+        sleep 0.2
+        n=$((n + 1))
+    done
+    exit 0
+    ;;
+slow)
+    sleep 3
+    beat
+    sleep 2
+    beat
+    sleep 2
+    ;;
+esac
+printf 'GRIMOIRE' >"${GRIMOIRE_SYSROOT:?}/dev/fb0"
+beat
+[ -n "${FAKE_EXIT_STATE:-}" ] && echo "$FAKE_EXIT_STATE" >"${SHIM_STATE:?}/lipc/com.lab126.powerd.state"
+if [ "${FAKE_MODE:-}" = update ]; then
+    echo "grimoire update script=${GRIMOIRE_UPDATE_SCRIPT:-}" >>"$SHIM_LOG"
+    echo preview >"${GRIMOIRE_UPDATE_REQUEST:?}"
+fi
+sleep 0.3
+echo "grimoire exits" >>"$SHIM_LOG"
+exit 0

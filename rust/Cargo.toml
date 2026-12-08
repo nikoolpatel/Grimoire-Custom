@@ -1,0 +1,111 @@
+# Grimoire in Rust: the same app as the C tree (../src), module for module. rust/PORTING.md has the
+# rules; ../Makefile's rust-* targets build and check it.
+#
+# The app's version is ../VERSION (build.rs passes it in as GRIMOIRE_VERSION), never this file's.
+[package]
+name = "grimoire"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.97"
+publish = false
+license = "GPL-3.0-or-later"
+build = "build.rs"
+autobins = false
+autotests = true
+
+# The C build's variants (../Makefile):
+#   kindle  GRIMOIRE_KINDLE: FBInk display, evdev input, the Kindle's light and power service.
+#           Linux on ARM only (cargo zigbuild --target armv7-unknown-linux-musleabihf).
+#   sim     GRIMOIRE_SIM: the headless runner (tests/scenarios/*.qs, docs/SIM.md).
+#   neither the host build: the library, the host tools and cargo test (the C unit tests'
+#           build, which links no platform; here the platform calls go to platform_none.rs).
+# One more, with no C twin:
+#   external-platform  the platform is another crate's: it implements platform::Platform, hands it to
+#           platform::register and calls mainloop::main (PORTING.md, Variants). Not with kindle or sim.
+[features]
+default = []
+kindle = []
+sim = []
+external-platform = []
+# A platform kept in another crate whose system runs a Linux kernel under another name than Linux: the sandbox's
+# worker steps are built for it, and its workers hold the ones that need no root (sandbox.rs, PORTING.md). The
+# rest of what needs only a Linux kernel is built for it too: the kernel's clocks (pdfwork.rs), the background
+# children's caps, names and parent-death signals (childcaps.rs, bgjob.rs, bgwork_template.rs, bgwork_compact.rs,
+# apphost.rs) and Live view's socket tuning (live.rs).
+linux-kernel = []
+
+[lib]
+name = "grimoire"
+path = "src/lib.rs"
+
+# The Kindle app: the same binary as ../Makefile's build/kindle/grimoire.
+[[bin]]
+name = "grimoire"
+path = "src/bin/grimoire.rs"
+required-features = ["kindle"]
+
+# The scripted runner: the same command line and script protocol as build/host/grimoire-headless.
+[[bin]]
+name = "grimoire-headless"
+path = "src/bin/grimoire-headless.rs"
+required-features = ["sim"]
+
+# tools/grimoire-export.c: a data root to PDFs and PNGs on a computer (the gate runs it).
+[[bin]]
+name = "grimoire-export"
+path = "src/bin/grimoire-export.rs"
+
+# The host-only touch-trace replay and threshold study; it links the same pure touchgest module.
+[[bin]]
+name = "tgstudy"
+path = "src/bin/tgstudy.rs"
+
+# tools/mkicon.c and tools/mklogo.c: the committed Library cover and logo, run by hand.
+[[bin]]
+name = "mkicon"
+path = "src/bin/mkicon.rs"
+
+[[bin]]
+name = "mklogo"
+path = "src/bin/mklogo.rs"
+
+[dependencies]
+libc = "0.2"
+# Installed widgets are WebAssembly modules. wasmi is a pure-Rust interpreter, so it follows the
+# app to the Kindle's armv7 target and needs no C runtime of its own. `auto-dispatch` lets wasmi's
+# build script choose how one instruction follows another: by tail calls where the build makes them
+# (an optimized build without debug assertions, as the Kindle's is), and by a loop elsewhere (the
+# build of the unit tests and of the headless runner), where a call in tail position is a real call
+# and takes native stack for every instruction a module runs. The feature adds no crate.
+wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+# The PDF import (2.1.0-beta.2, DESIGN.md 5): hayro pinned exactly; 0.9.0 is under two weeks old until
+# 2026-11-16 (D12). `png` is already in its tree (same version), used to encode the pages.
+hayro = { version = "=0.8.0", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+png = "=0.18.1"
+# Your own fonts (2.1.0-beta.2, DESIGN.md 5): the memory-safe font parser hayro-interpret already brings, at the
+# very version it brings (one skrifa in the build, never a second), with the features it asks for.
+# Cargo.lock also names skrifa 0.44 and read-fonts 0.41: they are glifo's, and glifo is vello_cpu's optional
+# text renderer. The lock names it because vello_cpu's `std` and `png` features mention it; it is compiled
+# only with vello_cpu's `text` feature, which hayro does not ask for. deny.toml bans glifo, so the deny job
+# fails if a build would ever take it, and tests/test_sec_invariants.rs holds the lock, this pin and that
+# ban together.
+skrifa = "=0.46.2"
+
+[build-dependencies]
+cc = "1"
+
+# The C builds: host -O1 with sanitizers (Rust checks bounds and overflow in debug instead), Kindle
+# -O2 stripped. Overflow checks stay on in the dev profile so a C wraparound the port must keep is
+# written as wrapping_* on purpose, never by accident.
+[profile.dev]
+opt-level = 1
+overflow-checks = true
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+incremental = false

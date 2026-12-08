@@ -1,0 +1,58 @@
+# Index UI changed in Rust: Graph and incoming counts. Other pixels and every event result retain the C baseline.
+# Recorded again for 2.3's redesign (#209): the Pages view has the status bar above its header (its rows are left
+# out of each hash), Classic's corners are rounder, and in landscape twenty names take a third Index screen.
+pages pg index f1cc3c200dcac39a
+pages pg many index 0 (screen 0) ecbfdf01aa2e7a14
+pages pg many index 1 (screen 1) 9dc55ead31bbbedf
+pages pg many index 2 (screen 1) 9dc55ead31bbbedf
+pages pg name only 1 bd0a5b49efca1212
+pages pg readonly index ae010bbc7cefea16
+pages pg unreadable index 23d1eb9a75224733
+pages pc index 805fef5257c27972
+pages pc many index 0 (screen 0) 8099fb88f692aa7d
+pages pc many index 1 (screen 1) 00986da5449509bc
+pages pc many index 2 (screen 1) 00986da5449509bc
+pages pc name only 1 d2ea3e97e57e5ea6
+pages pc readonly index d7ceb3e69895ac94
+pages pc unreadable index 6248f3aa45422f7d
+pages lg index e0e72c87f5bbc0b0
+pages lg many index 0 (screen 0) 84c8af4d556712a0
+pages lg many index 1 (screen 1) 83cdb8245d799f70
+pages lg many index 2 (screen 2) abe5ea52904fb07f
+pages lg name only 1 a563bdcc5e25d05e
+pages lg readonly index e934a753f769abd4
+pages lg unreadable index 56af7cdc46d6eccf
+pages lc index 17bcea3648b9fe4e
+pages lc many index 0 (screen 0) 0568f2aeae78f2b2
+pages lc many index 1 (screen 1) 6009e75f55accba1
+pages lc many index 2 (screen 2) b08f1ec0c7063f60
+pages lc name only 1 51de08862945dccd
+pages lc readonly index f2c8653c280c85c7
+pages lc unreadable index 74b26ee4bd33eb97
+pages tap 11 1 -> 0 target 30 tab 1 screen 0 idx 0 ticked 0 kb 0 f1cc3c200dcac39a
+pages tap 12 0 -> 0 target 30 tab 1 screen 0 idx 0 ticked 0 kb 1 769ad50c32726506
+pages lang en pg 0ef4ad27f3da3018
+pages lang en pc c8a96057d5474c4c
+pages lang en lg 816a838a518ddd52
+pages lang en lc e9ff315d104bd445
+pages lang es pg b068033e6d362a4b
+pages lang es pc 30bbc0e8c9f36f88
+pages lang es lg 57245b529bb4fbd9
+pages lang es lc fc88127ad52841f3
+pages lang ja pg b44629c86e4ef95c
+pages lang ja pc 76055cbca62a0b4a
+pages lang ja lg 24b244747b4b7fb1
+pages lang ja lc 5b245b8c8b4c1957
+pages lang pl pg 3f5461eda1bad1af
+pages lang pl pc 754ea446da764c54
+pages lang pl lg f25b6bca8df5e544
+pages lang pl lc e9fc759cd803b2ac
+# The number pad (Go to page) has the text line's keys and caret (2.1.0-beta.2): its screens' pixels, not its results.
+pages pg jump 7300fb9a653f8da6
+pages pc jump 5519b19c58649d41
+pages lg jump 7133f03d6902a924
+pages lc jump 778d9911e9c743e1
+pages typed '12' -> 2 target 11 kb 0 text '12' 1e17b6f5ae104050
+pages typed '31' -> 0 target 11 kb 1 text '31' 1242513d7cd983e2
+pages typed '0' -> 0 target 11 kb 1 text '0' 9431a40ba0df67f2
+pages typed '7x' -> 2 target 6 kb 0 text '7' 1bee30b696dc49e0

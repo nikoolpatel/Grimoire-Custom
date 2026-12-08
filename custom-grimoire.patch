@@ -1,0 +1,597 @@
+--- a/rust/src/editor.rs
++++ b/rust/src/editor.rs
+@@ -101,6 +101,10 @@
+ const P_WIDGET_MANAGE: i32 = 34;
+ /// the tool picker's Select (Select mode, select.rs)
+ const P_PICK_SELECT: i32 = 66;
++const P_CUSTOM_HORIZONTAL: i32 = 9001;
++const P_CUSTOM_SCRATCH: i32 = 9002;
++const P_CUSTOM_PALM: i32 = 9003;
++const P_CUSTOM_CIRCLE: i32 = 9004;
+ 
+ /// Which input started the current gesture, and what it does.
+ #[repr(i32)]
+@@ -1195,8 +1199,10 @@
+ 
+ fn panel_rect_at(a: &App, x: i32, y: i32) -> Rect {
+     let s = ed_ref(a);
+-    let w = if s.collapsed { box_() } else { pw() };
+-    let h = if s.collapsed { box_() } else { panel_height(g_fit(), npins(&a.settings)) };
++    let (w,h) = if s.collapsed { (box_(),box_()) } else if a.settings.panel_horizontal {
++        let cell=horizontal_panel_cell(a.w,npins(&a.settings));
++        (cell*(17+npins(&a.settings)),cell)
++    } else { (pw(),panel_height(g_fit(),npins(&a.settings))) };
+     // Anywhere on the screen, up to its very edges (fit_panel_to still sizes it with room to spare).
+     let x = clampi(x, 0, a.w - w);
+     let y = clampi(y, 0, a.h - h);
+@@ -1357,6 +1363,11 @@
+ }
+ 
+ fn draw_panel(a: &mut App) {
++    if a.settings.panel_horizontal && !ed_ref(a).collapsed {
++        let s=ed(a); hits_clear(&mut s.hits); s.panel_cells.clear();
++        s.white_mark=false; s.tool_button_shows=TB_NONE;
++        draw_horizontal_panel(a); return;
++    }
+     let App { screen: c, settings: st, ed, .. } = a;
+     let s = ed.as_deref_mut().unwrap();
+     let p = s.panel;
+@@ -1569,6 +1580,87 @@
+     }
+ }
+ 
++// Horizontal panel: 17 cells including the grip, collapse, page chip and 14 buttons.
++fn horizontal_panel_cell(screen_w: i32, pins: i32) -> i32 {
++    ((screen_w - 2 * ui_px(10.0)) / (17 + pins)).min(ui_px(108.0)).max(1)
++}
++
++fn draw_horizontal_panel(a: &mut App) {
++    let cell = horizontal_panel_cell(a.w, npins(&a.settings));
++    let App { screen: c, settings: st, ed, .. } = a;
++    let s = ed.as_deref_mut().unwrap();
++    let p = s.panel;
++    ui_frame(c, p, ui_px(22.0), 255, true, 0);
++    ui_frame(c, p, ui_px(22.0), 0, false, ui_px(2.0));
++    let pad = ui_px(5.0);
++    let mut i = 0;
++    let mut next = || {
++        let r = Rect { x: p.x + i * cell + pad, y: p.y + pad,
++                       w: (cell - 2 * pad).max(1), h: (cell - 2 * pad).max(1) };
++        i += 1;
++        r
++    };
++    let button = |c: &mut Canvas, s: &mut EditorState, r: Rect, icon: IconKind, id: i32, arg: i32, style: ButtonStyle, enabled: bool| {
++        ui_button(c, r, icon, "", style);
++        if enabled { hits_add(&mut s.hits, r, id, arg); }
++        s.panel_cells.push(r);
++    };
++    button(c, s, next(), IconKind::Grip, P_GRIP, 0, ButtonStyle::Plain, true);
++    button(c, s, next(), IconKind::Collapse, P_COLLAPSE, 0, ButtonStyle::Plain, true);
++    let dt = button_tool(st);
++    let selecting = s.sel.state != SelState::Off;
++    let dt_pinned = settings_pinned(st, dt);
++    let r = next();
++    if selecting {
++        ui_button(c, r, IconKind::Lasso, "", ButtonStyle::Selected);
++        s.tool_button_shows = TB_SELECT;
++    } else if dt_pinned {
++        ui_button(c, r, IconKind::Grid, "", ButtonStyle::Plain);
++        s.tool_button_shows = TB_GRID;
++    } else {
++        draw_pen_button(c, st, s, r, dt);
++        s.tool_button_shows = dt.0;
++    }
++    hits_add(&mut s.hits, r, P_TOOLPICK, 0); s.panel_cells.push(r);
++    for j in 0..npins(st) {
++        let r = next(); let t = st.pins[j as usize];
++        draw_pen_button(c, st, s, r, t);
++        hits_add(&mut s.hits, r, P_TOOL, t.0); s.panel_cells.push(r);
++    }
++    button(c, s, next(), IconKind::Eraser, P_TOOL, TOOL_ERASER.0,
++        if selecting { ButtonStyle::Plain } else { tool_style(st, TOOL_ERASER) }, true);
++    let r = next();
++    button(c, s, r, IconKind::None, P_SHAPES, 0, ButtonStyle::Plain, true);
++    let icon = rect_inflate(r, -ui_px(18.0));
++    font_draw_icon(c, FontFace::Regular, if st.shapes {0xF0831} else {0xF0832}, icon, 0);
++    if !st.shapes { canvas_slash(c, icon, ui_px(4.0)); }
++    button(c, s, next(), IconKind::Tune, P_PENSET, 0, ButtonStyle::Plain, true);
++    let hist = if s.open { s.cur_hist() } else { None };
++    let cu = hist.is_some_and(|j| history_can_undo(&s.hist[j].h));
++    let cr = hist.is_some_and(|j| history_can_redo(&s.hist[j].h));
++    let clear = s.open_page().is_some_and(|p| !p.strokes.is_empty())
++        || (s.open && nav_links_of(&s.nav, s.open_pid(), &mut 0)>0);
++    let prev = s.index > 0;
++    for (icon, id, enabled) in [(IconKind::Undo,P_UNDO,cu),(IconKind::Redo,P_REDO,cr),
++        (IconKind::Broom,P_CLEAR,clear),(IconKind::Prev,P_PREV,prev)] {
++        button(c,s,next(),icon,id,0,if enabled {ButtonStyle::Plain}else{ButtonStyle::Disabled},enabled);
++    }
++    let r = next();
++    let page = if s.peek.active {s.peek.index} else {s.index} + 1;
++    let full = format!("{}/{}", page, s.nb.npages());
++    let px = ui_small_size().min(r.w as f32 * 0.32);
++    let label = if font_measure(FontFace::Bold,px,&full) <= r.w-ui_px(8.0) {full}else{page.to_string()};
++    ui_frame(c,r,ui_px(10.0),0,false,ui_px(2.0));
++    font_draw_centered(c,FontFace::Bold,px,r,&label,0);
++    hits_add(&mut s.hits,r,P_PAGES,0); s.panel_cells.push(r);
++    let last = s.index >= s.nb.npages()-1;
++    for (icon,id) in [(if last {IconKind::Plus}else{IconKind::Next},P_NEXT),
++        (IconKind::LinkPlus,P_LINKS),(IconKind::Grid,P_WIDGETS),(IconKind::Paper,P_PAPER),
++        (IconKind::Gear,P_SETTINGS),(IconKind::Library,P_LIBRARY)] {
++        button(c,s,next(),icon,id,0,ButtonStyle::Plain,true);
++    }
++}
++
+ /// The expanded panel's button at (x, y): the one there, or for a finger landing between buttons (a
+ /// gap, a divider, the frame's margin beside them) the nearest one, so the column has no dead strips
+ /// (the nearest by rows first: beside a button is that button). None on a greyed-out button, as ever.
+@@ -1581,7 +1673,9 @@
+         return None;
+     }
+     let off = |lo: i32, len: i32, v: i32| (lo - v).max(v - (lo + len - 1)).max(0);
+-    let cell = s.panel_cells.iter().min_by_key(|r| (off(r.y, r.h, yi), off(r.x, r.w, xi)))?;
++    let cell = s.panel_cells.iter().min_by_key(|r| if s.panel.w>s.panel.h {
++        (off(r.x,r.w,xi),off(r.y,r.h,yi))
++    }else{(off(r.y,r.h,yi),off(r.x,r.w,xi))})?;
+     hits_find(&s.hits, (cell.x + cell.w / 2) as f32, (cell.y + cell.h / 2) as f32).copied()
+ }
+ 
+@@ -2017,6 +2111,7 @@
+         record: false,
+         keyboard_open,
+         ink,
++        strict_palm: a.settings.strict_palm,
+         controls: [s.panel, strip],
+         keys,
+     });
+@@ -3539,10 +3634,15 @@
+         (P_SHAPE_CORNER,""),
+         (P_SHAPE_MIN,""),
+         (P_SHAPE_LINKS,tr(if st.shape_links {n_("Snap link areas: On")}else{n_("Snap link areas: Off")})),
++        (P_CUSTOM_HORIZONTAL,if st.panel_horizontal {"Horizontal toolbar: On"}else{"Horizontal toolbar: Off"}),
++        (P_CUSTOM_SCRATCH,if st.scratch_erase {"Scratch to erase: On"}else{"Scratch to erase: Off"}),
++        (P_CUSTOM_CIRCLE,if st.circle_select {"Circle to select: On"}else{"Circle to select: Off"}),
++        (P_CUSTOM_PALM,if st.strict_palm {"Strict palm rejection: On"}else{"Strict palm rejection: Off"}),
+         (P_SHAPE_DONE,tr("Done")),
+     ];
+     let n=rows.len() as i32;
+-    let (w,rh,g)=(ui_px(1116.0).min(aw-ui_px(20.0)),ui_px(120.0),ui_px(16.0));
++    let (w,g)=(ui_px(1116.0).min(aw-ui_px(20.0)),ui_px(16.0));
++    let rh=ui_px(120.0).min(((ah-ui_px(160.0)-(n-1)*g)/n).max(1));
+     let h=ui_px(140.0)+n*rh+(n-1)*g;
+     let mut x=s.panel.x-w-ui_px(20.0);
+     if x<ui_px(10.0) {x=s.panel.x+s.panel.w+ui_px(20.0);}
+@@ -5460,6 +5560,158 @@
+     show(a, region, RefreshMode::Fast);
+ }
+ 
++// Recognise only a quick horizontal zigzag, not a single crossing line or underline.
++// Coordinates are page px; mm_per_px includes the current zoom.
++fn scratch_zigzag(pts: &[PenSample], mm_per_px: f32) -> bool {
++    if pts.len() < 8 || pts.len() > 4096 || !mm_per_px.is_finite() || mm_per_px <= 0.0 { return false; }
++    let duration = pts.last().unwrap().t_ms.wrapping_sub(pts[0].t_ms);
++    if !(90..=1500).contains(&duration) { return false; }
++    let (mut minx,mut maxx,mut miny,mut maxy)=(pts[0].x,pts[0].x,pts[0].y,pts[0].y);
++    let mut travel=0.0f32;
++    for p in pts {
++        if !p.x.is_finite() || !p.y.is_finite() { return false; }
++        minx=minx.min(p.x); maxx=maxx.max(p.x); miny=miny.min(p.y); maxy=maxy.max(p.y);
++    }
++    let w=(maxx-minx)*mm_per_px; let h=(maxy-miny)*mm_per_px;
++    if !(10.0..=80.0).contains(&w) || !(1.0..=12.0).contains(&h) || w < 2.0*h {return false;}
++    // Hysteresis: small hand tremors do not count as turns.
++    let leg=(w*0.35).max(4.0)/mm_per_px;
++    let mut extreme=pts[0].x;
++    let mut dir=0i32;
++    let mut turns=0;
++    let first=pts[0].x;
++    for pair in pts.windows(2) {
++        let x=pair[1].x; travel+=(x-pair[0].x).abs()*mm_per_px;
++        if dir==0 {
++            if (x-first).abs()>=leg {dir=if x>first {1}else{-1};extreme=x;}
++        } else if dir>0 {
++            if x>extreme {extreme=x;} else if extreme-x>=leg {turns+=1;dir=-1;extreme=x;}
++        } else if x<extreme {extreme=x;} else if x-extreme>=leg {turns+=1;dir=1;extreme=x;}
++    }
++    turns>=3 && travel>=3.0*w
++}
++
++// Commit one whole-stroke erase action without recording the scratch as ink.
++// If no suitable existing stroke is hit, the scratch stays normal ink.
++fn try_scratch_erase(a: &mut App) -> bool {
++    if !a.settings.scratch_erase {return false;}
++    let dpi=a.dpi;
++    let s=ed_ref(a);
++    if s.sh.preview.is_some() || s.sel.state != SelState::Off {return false;}
++    let Some(cur)=s.cur.as_ref() else {return false;};
++    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER || !scratch_zigzag(&cur.pts,s.zoom*25.4/dpi) {return false;}
++    let Some(ip)=s.page_ix() else {return false;};
++    let Some(page)=s.open_page() else {return false;};
++    if page.readonly {return false;}
++    if page.strokes.len()>20_000 {return false;}
++    let pid=s.open_pid();
++    let mut dirty=cur.bbox;
++    let radius=mm_to_px(0.8,dpi)/s.zoom;
++    let bounds=rect_inflate(cur.bbox,(mm_to_px(3.0,dpi)/s.zoom).ceil() as i32);
++    let mut ids=Vec::new();
++    for (i,st) in page.strokes.iter().enumerate() {
++        // Reject strokes extending outside the scribbled word's vicinity (rules, drawings,
++        // neighbouring long strokes), and strokes potentially covered by precise erasures.
++        if !stroke_is_ink(st) || st.tool==TOOL_HIGHLIGHTER
++            || s.nav.links.iter().any(|l|l.pid==pid && (l.seed==st.seed || (l.has_area && rect_overlaps(l.area,st.bbox))))
++            || !rect_overlaps(st.bbox,cur.bbox)
++            || st.bbox.x<bounds.x || st.bbox.y<bounds.y
++            || st.bbox.x+st.bbox.w>bounds.x+bounds.w || st.bbox.y+st.bbox.h>bounds.y+bounds.h
++            || page.strokes[i+1..].iter().any(|later|stroke_is_erase(later)&&rect_overlaps(later.bbox,st.bbox)) {continue;}
++        if cur.pts.windows(2).any(|p|stroke_hit_segment(st,p[0].x,p[0].y,p[1].x,p[1].y,radius,dpi)) {
++            ids.push(i as i32); dirty=rect_union(dirty,st.bbox);
++        }
++    }
++    if ids.is_empty() || ids.len()>80 {return false;}
++    let s=ed(a);
++    let Some(h)=s.cur_hist() else {return false;};
++    // Acquire undo storage before changing the page, and use existing stroke history.
++    let mut removed=Vec::new();
++    if removed.try_reserve_exact(ids.len()).is_err() {return false;}
++    s.sh.last_lift=s.cur.as_ref().and_then(|c|c.pts.last().copied());
++    s.cur=None; s.owner=Owner::None; s.boxes.stale=true;
++    s.base_hold=false;
++    display_pen_mode(false);
++    live_reset();
++    let page=s.hist[ip].page.as_deref_mut().unwrap();
++    for &i in ids.iter().rev() {removed.push(page_remove(page,i));}
++    removed.reverse();
++    history_push_erase(&mut s.hist[h].h,&ids,removed);
++    mark_changed(s); s.panel_stale=true;
++    draw_page(a,dirty);
++    show(a,dirty,RefreshMode::Ui);
++    // History stores the removed strokes. Skip a tile patch from the transient scratch.
++    let s=ed(a);
++    s.step_pushes=s.hist[h].h.pushes;
++    step_end(s,dirty);
++    repaint_panel(a,RefreshMode::Ui);
++    true
++}
++
++#[cfg(test)]
++#[test]
++fn scratch_zigzag_rejects_lines_and_slow_writing() {
++    let mk=|xy:&[(f32,f32)],dt:u32|xy.iter().enumerate().map(|(i,&(x,y))|PenSample{x,y,t_ms:i as u32*dt,..Default::default()}).collect::<Vec<_>>();
++    let zig=[(0.,0.),(10.,1.),(20.,2.),(10.,3.),(0.,4.),(10.,5.),(20.,6.),(10.,7.),(0.,8.)];
++    assert!(scratch_zigzag(&mk(&zig,40),1.0));
++    assert!(!scratch_zigzag(&mk(&zig,250),1.0));
++    let line=[(0.,0.),(3.,0.),(6.,0.),(9.,0.),(12.,0.),(15.,0.),(18.,0.),(21.,0.)];
++    assert!(!scratch_zigzag(&mk(&line,40),1.0));
++    let small=[(0.,0.),(2.,1.),(4.,2.),(2.,3.),(0.,4.),(2.,5.),(4.,6.),(2.,7.),(0.,8.)];
++    assert!(!scratch_zigzag(&mk(&small,40),1.0));
++}
++
++// An intentional single closed loop, not an underline, normal letter or backtracking scratch.
++fn circle_gesture(pts: &[PenSample], mm_per_px: f32) -> bool {
++    if pts.len()<12 || pts.len()>4096 || !mm_per_px.is_finite() || mm_per_px<=0.0 {return false;}
++    let duration=pts.last().unwrap().t_ms.wrapping_sub(pts[0].t_ms);
++    if !(180..=3500).contains(&duration) {return false;}
++    let (mut x0,mut y0,mut x1,mut y1)=(pts[0].x,pts[0].y,pts[0].x,pts[0].y);
++    for p in pts {
++        if !p.x.is_finite() || !p.y.is_finite() {return false;}
++        x0=x0.min(p.x);y0=y0.min(p.y);x1=x1.max(p.x);y1=y1.max(p.y);
++    }
++    let (w,h)=((x1-x0)*mm_per_px,(y1-y0)*mm_per_px);
++    if w<9.0 || h<5.0 || w>200.0 || h>200.0 {return false;}
++    let last=pts.last().unwrap();
++    let gap=(last.x-pts[0].x).hypot(last.y-pts[0].y)*mm_per_px;
++    if gap>(w.min(h)*0.45).min(6.0) {return false;}
++    let mut area=0.0f32;
++    let mut travel=0.0f32;
++    for i in 0..pts.len() {
++        let a=pts[i];let b=pts[(i+1)%pts.len()];
++        area+=(a.x-x0)*(b.y-y0)-(b.x-x0)*(a.y-y0);
++        travel+=(a.x-b.x).hypot(a.y-b.y)*mm_per_px;
++    }
++    let ratio=area.abs()*mm_per_px*mm_per_px/(2.0*w*h);
++    // An oval is about 0.785; doubled-back strokes have very little signed area.
++    (0.48..=1.15).contains(&ratio) && travel<3.1*(w+h)
++}
++
++fn try_circle_select(a: &mut App) -> bool {
++    if !a.settings.circle_select {return false;}
++    let s=ed_ref(a);
++    if s.sel.state!=SelState::Off || s.sh.preview.is_some() {return false;}
++    let Some(cur)=s.cur.as_ref() else {return false;};
++    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER || !circle_gesture(&cur.pts,s.zoom*25.4/a.dpi) {return false;}
++    select::select_ink_loop(a)
++}
++
++#[cfg(test)]
++#[test]
++fn custom_circle_gesture_geometry() {
++    let mk=|end:f32,rx:f32,ry:f32| (0..=32).map(|i|{
++        let t=end*i as f32/32.0;
++        PenSample{x:rx*t.cos(),y:ry*t.sin(),t_ms:i*25,..Default::default()}
++    }).collect::<Vec<_>>();
++    let tau=std::f32::consts::TAU;
++    assert!(circle_gesture(&mk(tau,20.0,6.0),1.0));
++    assert!(circle_gesture(&mk(-tau,20.0,6.0),1.0));
++    assert!(!circle_gesture(&mk(tau*0.7,20.0,6.0),1.0));
++    assert!(!circle_gesture(&mk(tau,2.0,3.0),1.0));
++    assert!(!circle_gesture(&mk(tau*2.0,20.0,6.0),1.0));
++}
++
+ // A stroke ends: draw_end_stroke keeps it (an undo step), and that step keeps the tiles it changed.
+ fn draw_end(a: &mut App) {
+     let s = ed(a);
+@@ -9170,6 +9422,23 @@
+             settings_save(&a.settings);draw_tools(a);
+             let r=ed(a).tools_rect;app_invalidate(a,r,RefreshMode::Ui);
+         }
++        P_CUSTOM_HORIZONTAL => {
++            close_tools(a);
++            a.settings.panel_horizontal=!a.settings.panel_horizontal;
++            if a.settings.panel_horizontal {
++                let w=horizontal_panel_cell(a.w,npins(&a.settings))*(17+npins(&a.settings));
++                let top=status_reserved(a).max(gui_status_h());
++                move_panel_to(a,(a.w-w)/2,top,RefreshMode::Ui);
++            }else{move_panel_to(a,0,ui_px(220.0),RefreshMode::Ui);}
++            persist_panel(a);
++        }
++        P_CUSTOM_SCRATCH | P_CUSTOM_PALM | P_CUSTOM_CIRCLE => {
++            if h.id==P_CUSTOM_SCRATCH {a.settings.scratch_erase=!a.settings.scratch_erase;}
++            else if h.id==P_CUSTOM_CIRCLE {a.settings.circle_select=!a.settings.circle_select;}
++            else {a.settings.strict_palm=!a.settings.strict_palm;}
++            settings_save(&a.settings);draw_tools(a);
++            let r=ed(a).tools_rect;app_invalidate(a,r,RefreshMode::Ui);
++        }
+         P_SHAPE_DONE => close_tools(a),
+         P_PICK_INK => {
+             let st = &mut a.settings;
+@@ -11782,7 +12051,7 @@
+ // On a landscape full-page view the margins are useful space for the panel. Keep the writer's
+ // chosen side, and move only horizontally; custom page sizes with no room retain the old placement.
+ fn landscape_panel_slot(a: &App, left: bool) -> Option<i32> {
+-    if !a.settings.landscape_fit || a.w <= a.h {return None;}
++    if a.settings.panel_horizontal || !a.settings.landscape_fit || a.w <= a.h {return None;}
+     let s=ed_ref(a);
+     let width=if s.collapsed {box_()}else{pw()};
+     let gap=ui_px(24.0);
+@@ -13207,7 +13476,7 @@
+         Owner::Draw => {
+             if ph == 1 {
+                 draw_sample(a, ev);
+-            } else {
++            } else if !(pen && ev.type_ == InType::PenUp && (try_scratch_erase(a) || try_circle_select(a))) {
+                 draw_end(a);
+             }
+         }
+--- a/rust/src/editor/select.rs
++++ b/rust/src/editor/select.rs
+@@ -1578,6 +1578,42 @@
+     (p.strokes.len(), p.strokes.last().map_or(0, |st| stroke_id(st)))
+ }
+ 
++/// Turn a completed ordinary pen loop into a temporary whole-stroke selection, only when
++/// visible existing ink is enclosed. The loop itself is not committed to the notebook.
++pub(super) fn select_ink_loop(a: &mut App) -> bool {
++    let dpi=a.dpi;
++    let s=ed_ref(a);
++    let Some(cur)=s.cur.as_ref() else {return false;};
++    let Some(page)=s.open_page() else {return false;};
++    if page.readonly || page.strokes.len()>20_000 {return false;}
++    let pts:Vec<(f32,f32)>=cur.pts.iter().map(|p|(p.x,p.y)).collect();
++    let Some(l)=Lasso::new(&pts) else {return false;};
++    let pid=s.open_pid();
++    let page_links:Vec<NavLink>=s.nav.links.iter().filter(|link|link.pid==pid).copied().collect();
++    let picked=lasso_select(page,&page_links,&l,dpi);
++    let plan=CutPlan{whole:picked.strokes,cut:Vec::new(),links:picked.links};
++    if plan.whole.is_empty() || !plan_shows(s,&plan,dpi) {return false;}
++    let dirty=cur.bbox;
++    let s=ed(a);
++    s.sh.last_lift=s.cur.as_ref().and_then(|c|c.pts.last().copied());
++    s.cur=None;
++    s.owner=Owner::None;
++    s.base_hold=false;
++    display_pen_mode(false);
++    live_reset();
++    // Treat as momentary Select, so tapping outside or Done returns to the pen.
++    s.sel=SelMode{by_hold:true,holding:false,..Default::default()};
++    sel_take(s,plan,&page_links,pts);
++    draw_page(a,dirty);
++    step_end(ed(a),dirty);
++    layout_bar(a);
++    let r=rect_union(page_to_screen(a,dirty),overlay_rect(a));
++    ed(a).sel.lift_rect=r;
++    redraw(a,r,RefreshMode::Ui);
++    repaint_panel(a,RefreshMode::Ui);
++    true
++}
++
+ /// The lasso lifted: what it encloses is selected (a toast when nothing is).
+ fn lasso_done(a: &mut App) {
+     let dpi = a.dpi;
+--- a/rust/src/store.rs
++++ b/rust/src/store.rs
+@@ -72,6 +72,11 @@
+     pub panel_x: i32,
+     pub panel_y: i32,
+     pub panel_collapsed: bool,
++    /// Custom notebook options (opt-in).
++    pub panel_horizontal: bool,
++    pub scratch_erase: bool,
++    pub circle_select: bool,
++    pub strict_palm: bool,
+     /// holding the pen button: 0 nothing, 1 eraser, 2 highlighter,
+     /// 3 white ink with the pen's own drawing tool
+     pub side_button: i32,
+@@ -5329,6 +5334,10 @@
+         b"panel_x" => s.panel_x = c_atoi(v),
+         b"panel_y" => s.panel_y = c_atoi(v),
+         b"panel_collapsed" => s.panel_collapsed = keep_bool("panel_collapsed", v),
++        b"panel_horizontal" => s.panel_horizontal = keep_bool("panel_horizontal", v),
++        b"scratch_erase" => s.scratch_erase = keep_bool("scratch_erase", v),
++        b"circle_select" => s.circle_select = keep_bool("circle_select", v),
++        b"strict_palm" => s.strict_palm = keep_bool("strict_palm", v),
+         b"side_button" => s.side_button = keep_int("side_button", v, 0, 3),
+         b"mirror_pdf" => s.mirror_pdf = keep_bool("mirror_pdf", v),
+         b"follow_rotation" => s.follow_rotation = keep_bool("follow_rotation", v),
+@@ -5755,6 +5764,10 @@
+     put_int(&mut b, "panel_x", s.panel_x);
+     put_int(&mut b, "panel_y", s.panel_y);
+     put_int(&mut b, "panel_collapsed", s.panel_collapsed as i32);
++    put_int(&mut b, "panel_horizontal", s.panel_horizontal as i32);
++    put_int(&mut b, "scratch_erase", s.scratch_erase as i32);
++    put_int(&mut b, "circle_select", s.circle_select as i32);
++    put_int(&mut b, "strict_palm", s.strict_palm as i32);
+     put_int(&mut b, "side_button", s.side_button);
+     put_int(&mut b, "mirror_pdf", s.mirror_pdf as i32);
+     put_int(&mut b, "follow_rotation", s.follow_rotation as i32);
+--- a/rust/src/touchgest.rs
++++ b/rust/src/touchgest.rs
+@@ -132,6 +132,8 @@
+     /// the notebook's page is in front with nothing over it (no sheet, keyboard, bar, picker or
+     /// menu): the only surface where a finger near the pen is the writing hand
+     pub ink: bool,
++    /// Optional stricter rejection on the notebook, including its toolbar.
++    pub strict_palm: bool,
+     /// controls on that page (the panel, the link-making strip): a finger landing on one is never
+     /// the writing hand
+     pub controls: [Rect; 2],
+@@ -1895,6 +1897,13 @@
+         t.pen |= c.tool == 1;
+         t.palm |= c.tool == 2;
+     }
++    // Do not let a palm touching the toolbar turn into a button press.
++    // Cancel before lifts or landings can emit a tap; lock existing contacts
++    // until they lift. Keep normal finger input when the pen is away.
++    if g.view.ink && g.view.strict_palm && touchgest_busy(g)
++        && (pen.prox || pen.touching || (pen.left_ms != 0 && TouchGest::gone_within(pen, k, 900))) {
++        touchgest_cancel(g, k, out);
++    }
+     if g.hold {
+         g.hold = false;
+         for t in g.t.iter_mut() {
+--- a/rust/tests/test_store.rs
++++ b/rust/tests/test_store.rs
+@@ -497,6 +497,10 @@
+     s.tools[TOOL_PENCIL.0 as usize].tilt_size = 99.0; // out of range, must clamp on load
+     s.panel_x = 123;
+     s.panel_collapsed = true;
++    s.panel_horizontal = true;
++    s.scratch_erase = true;
++    s.circle_select = true;
++    s.strict_palm = true;
+     s.pen_calib = InputCalib {
+         valid: true,
+         swap_xy: true,
+@@ -514,6 +518,7 @@
+     );
+     check_near!(t.tools[TOOL_PENCIL.0 as usize].tilt_size, 4.0f32, 1e-3);
+     check!(t.panel_x == 123 && t.panel_collapsed && t.pen_calib.valid && t.pen_calib.swap_xy);
++    check!(t.panel_horizontal && t.scratch_erase && t.circle_select && t.strict_palm);
+     check_near!(t.pen_calib.ax, -1860.0f32, 1e-2);
+ }
+ 
+--- a/rust/tests/test_touchgest.rs
++++ b/rust/tests/test_touchgest.rs
+@@ -1379,3 +1379,24 @@
+     run!(record_hover_three_and_measure);
+     done();
+ }
++
++#[test]
++fn custom_strict_palm_blocks_toolbar_and_recovers() {
++    let mut r=Rig::new();
++    let panel=Rect::new(0,0,1860,120);
++    touchgest_set_view(&mut r.g,TgView{ink:true,strict_palm:true,controls:[panel,RECT_EMPTY],..Default::default()});
++    r.pen.prox=true;
++    r.pen.touching=true;
++    r.down(0,200.0,50.0);
++    assert!(r.frame(13).is_empty());
++    r.up(0);
++    assert!(r.frame(13).is_empty());
++    r.pen.prox=false;
++    r.pen.touching=false;
++    r.pen.left_ms=r.k;
++    r.k+=1000;
++    r.down(0,200.0,50.0);
++    assert_eq!(types(&r.frame(13)),[InType::TouchDown]);
++    r.up(0);
++    assert_eq!(types(&r.frame(13)),[InType::TouchUp]);
++}
+--- /dev/null
++++ b/.github/workflows/custom-build.yml
+@@ -0,0 +1,77 @@
++name: Build custom Grimoire 2.3.1 (experimental)
++on: workflow_dispatch
++permissions:
++  contents: read
++env:
++  RUST_VERSION: '1.97.1'
++  ZIG_VERSION: '0.16.0'
++  CARGO_ZIGBUILD_VERSION: '0.23.0'
++  CARGO_NET_RETRY: '5'
++jobs:
++  build:
++    runs-on: macos-15
++    timeout-minutes: 60
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
++        with:
++          python-version: '3.12'
++      - name: Install Rust
++        # rustc, cargo and the Kindle's standard library, exactly RUST_VERSION. The Makefile finds
++        # them through RUST_BIN (the Mac has a Homebrew rustc that shadows rustup's).
++        run: |
++          rustup toolchain install "$RUST_VERSION" --profile minimal --target armv7-unknown-linux-musleabihf --no-self-update
++          rustup default "$RUST_VERSION"
++          echo "RUST_BIN=$(dirname "$(rustup which --toolchain "$RUST_VERSION" rustc)")" >> "$GITHUB_ENV"
++      - name: Install zig
++        # zig links the Kindle binary and compiles the vendored C (cargo-zigbuild runs it). The
++        # archive's sha256 is written here, from ziglang.org's index for this release: the download
++        # is checked against it, never against a hash that came with it.
++        run: |
++          case "$(uname -m)" in
++            arm64) arch=aarch64 sum=b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489 ;;
++            x86_64) arch=x86_64 sum=0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7 ;;
++            *) echo "no zig ${ZIG_VERSION} pinned for $(uname -m)"; exit 1 ;;
++          esac
++          curl --fail --location --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" \
++            "https://ziglang.org/download/${ZIG_VERSION}/zig-${arch}-macos-${ZIG_VERSION}.tar.xz"
++          echo "${sum}  ${RUNNER_TEMP}/zig.tar.xz" | shasum -a 256 -c -
++          mkdir "$RUNNER_TEMP/zig"
++          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
++          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
++      - name: Install cargo-zigbuild
++        # From crates.io at its pinned version, with the crate's own Cargo.lock (--locked).
++        run: |
++          PATH="$RUST_BIN:$PATH" cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root "$RUNNER_TEMP/cargo-zigbuild"
++          echo "$RUNNER_TEMP/cargo-zigbuild/bin" >> "$GITHUB_PATH"
++      - name: Check the toolchain and fetch the crates
++        # The versions are the pinned ones. rust/Cargo.lock decides every crate (--locked fails the
++        # job on a lockfile that would change, instead of changing it); the Makefile's licenses step
++        # reads the libc crate from the fetched sources.
++        run: |
++          test "$("$RUST_BIN/rustc" --version | cut -d' ' -f2)" = "$RUST_VERSION"
++          test "$(zig version)" = "$ZIG_VERSION"
++          test "$(cargo-zigbuild --version)" = "cargo-zigbuild $CARGO_ZIGBUILD_VERSION"
++          "$RUST_BIN/rustc" -vV
++          zig version
++          (cd rust && PATH="$RUST_BIN:$PATH" cargo fetch --locked)
++      - name: Run gesture and persistence tests
++        run: |
++          cd rust
++          export PATH="$RUST_BIN:$PATH"
++          cargo test --locked --lib scratch_zigzag_rejects_lines_and_slow_writing
++          cargo test --locked --lib custom_circle_gesture_geometry
++          cargo test --locked --test test_touchgest
++          cargo test --locked --test test_store
++      - name: Build Kindle launcher
++        run: make package
++      - name: Collect launcher
++        run: |
++          mkdir -p custom-output/documents
++          cp build/dist/stage/documents/Grimoire.sh custom-output/documents/
++          (cd custom-output && shasum -a 256 documents/Grimoire.sh > SHA256SUMS.txt)
++      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
++        with:
++          name: Grimoire-2.3.1-custom-experimental
++          path: custom-output/
++          if-no-files-found: error

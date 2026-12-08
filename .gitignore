@@ -1,0 +1,8 @@
+build
+dist/
+grimoire-data/
+*.o
+.DS_Store
+
+__pycache__/
+rust/target/
