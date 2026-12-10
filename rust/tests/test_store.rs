@@ -501,6 +501,7 @@ fn settings_roundtrip() {
     s.scratch_erase = true;
     s.circle_select = true;
     s.strict_palm = true;
+    s.double_tap_undo = true;
     s.pen_calib = InputCalib {
         valid: true,
         swap_xy: true,
@@ -518,7 +519,7 @@ fn settings_roundtrip() {
     );
     check_near!(t.tools[TOOL_PENCIL.0 as usize].tilt_size, 4.0f32, 1e-3);
     check!(t.panel_x == 123 && t.panel_collapsed && t.pen_calib.valid && t.pen_calib.swap_xy);
-    check!(t.panel_horizontal && t.scratch_erase && t.circle_select && t.strict_palm);
+    check!(t.panel_horizontal && t.scratch_erase && t.circle_select && t.strict_palm && t.double_tap_undo);
     check_near!(t.pen_calib.ax, -1860.0f32, 1e-2);
 }
 

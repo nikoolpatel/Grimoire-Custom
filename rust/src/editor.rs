@@ -105,6 +105,7 @@ const P_CUSTOM_HORIZONTAL: i32 = 9001;
 const P_CUSTOM_SCRATCH: i32 = 9002;
 const P_CUSTOM_PALM: i32 = 9003;
 const P_CUSTOM_CIRCLE: i32 = 9004;
+const P_CUSTOM_DOUBLE_TAP: i32 = 9005;
 
 /// Which input started the current gesture, and what it does.
 #[repr(i32)]
@@ -676,6 +677,9 @@ pub struct EditorState {
     lm: LinkMaking,
     /// a finger on the page (OWN_LINK)
     link_press: Press,
+    // Finger-only undo: remember a short, unconsumed tap on the notebook page.
+    undo_tap: Option<(f32, f32, u32, u32)>,
+    undo_tap_down: u32,
     link_down_at: u32,
     link_held: bool,
     /// that finger's down ended a selection (a tap outside it, design 6.1): its tap and its swipe do nothing
@@ -3638,6 +3642,7 @@ fn draw_shape_menu(a: &mut App) {
         (P_CUSTOM_SCRATCH,if st.scratch_erase {"Scratch to erase: On"}else{"Scratch to erase: Off"}),
         (P_CUSTOM_CIRCLE,if st.circle_select {"Circle to select: On"}else{"Circle to select: Off"}),
         (P_CUSTOM_PALM,if st.strict_palm {"Strict palm rejection: On"}else{"Strict palm rejection: Off"}),
+        (P_CUSTOM_DOUBLE_TAP,if st.double_tap_undo {"Double tap to undo: On"}else{"Double tap to undo: Off"}),
         (P_SHAPE_DONE,tr("Done")),
     ];
     let n=rows.len() as i32;
@@ -5560,36 +5565,49 @@ fn shape_hold_tick(a: &mut App, now: u32) {
     show(a, region, RefreshMode::Fast);
 }
 
-// Recognise a deliberate horizontal scrub, including nearly flat back-and-forth motion.
-// Coordinates are page px; mm_per_px includes the current zoom.
+// Recognise a deliberate scrub along any direction. Keep V2's horizontal thresholds,
+// and test rotated axes for upright/diagonal scratches. Screen mm are zoom independent.
 fn scratch_zigzag(pts: &[PenSample], mm_per_px: f32) -> bool {
     if pts.len() < 6 || pts.len() > 4096 || !mm_per_px.is_finite() || mm_per_px <= 0.0 { return false; }
     let duration = pts.last().unwrap().t_ms.wrapping_sub(pts[0].t_ms);
-    if !(60..=2500).contains(&duration) { return false; }
-    let (mut minx,mut maxx,mut miny,mut maxy)=(pts[0].x,pts[0].x,pts[0].y,pts[0].y);
-    let mut travel=0.0f32;
+    if !(60..=2500).contains(&duration) || pts.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) { return false; }
+    // Eight axes cover all undirected angles, with at most 11.25 degrees of mismatch.
+    (0..8).any(|i| {
+        let angle = i as f32 * std::f32::consts::PI / 8.0;
+        let (sin, cos) = angle.sin_cos();
+        scratch_on_axis(pts, mm_per_px, cos, sin, i == 0)
+    })
+}
+
+fn scratch_on_axis(pts: &[PenSample], mm: f32, cos: f32, sin: f32, horizontal: bool) -> bool {
+    let project = |p: &PenSample| (p.x*cos + p.y*sin, -p.x*sin + p.y*cos);
+    let (first, cross) = project(&pts[0]);
+    let (mut lo, mut hi, mut clo, mut chi) = (first, first, cross, cross);
     for p in pts {
-        if !p.x.is_finite() || !p.y.is_finite() { return false; }
-        minx=minx.min(p.x); maxx=maxx.max(p.x); miny=miny.min(p.y); maxy=maxy.max(p.y);
+        let (u,v) = project(p);
+        lo=lo.min(u); hi=hi.max(u); clo=clo.min(v); chi=chi.max(v);
     }
-    let w=(maxx-minx)*mm_per_px; let h=(maxy-miny)*mm_per_px;
-    if !(8.0..=120.0).contains(&w) || h > 24.0 || h > w*0.8 { return false; }
-    // A reversal must cover a substantial fraction of the width; tiny wiggles don't count.
-    let leg=(w*0.25).max(2.5)/mm_per_px;
-    let mut extreme=pts[0].x;
+    let w=(hi-lo)*mm; let h=(chi-clo)*mm;
+    if !(8.0..=120.0).contains(&w) || h > 24.0 || h > w*0.8 {return false;}
+    let leg=(w*0.25).max(2.5)/mm;
+    let mut extreme=first;
     let mut dir=0i32;
     let mut turns=0;
-    let first=pts[0].x;
-    for pair in pts.windows(2) {
-        let x=pair[1].x; travel+=(x-pair[0].x).abs()*mm_per_px;
+    let mut travel=0.0f32;
+    let mut previous=first;
+    for p in &pts[1..] {
+        let (x,_) = project(p);
+        travel+=(x-previous).abs()*mm;
+        previous=x;
         if dir==0 {
             if (x-first).abs()>=leg {dir=if x>first {1}else{-1};extreme=x;}
         } else if dir>0 {
             if x>extreme {extreme=x;} else if extreme-x>=leg {turns+=1;dir=-1;extreme=x;}
         } else if x<extreme {extreme=x;} else if x-extreme>=leg {turns+=1;dir=1;extreme=x;}
     }
-    // Allow three strong passes across a word; smaller scratches still need four.
-    (turns>=3 && travel>=2.8*w) || (w>=14.0 && turns>=2 && travel>=2.6*w)
+    // Preserve V2's three-pass rule on horizontal strokes. On other axes, three
+    // passes need a strong retrace (limited perpendicular drift) to avoid letters.
+    (turns>=3 && travel>=2.8*w) || (w>=14.0 && turns>=2 && travel>=2.6*w && (horizontal || h<=w*0.55))
 }
 
 // Commit one whole-stroke erase action without recording the scratch as ink.
@@ -5612,7 +5630,8 @@ fn try_scratch_erase(a: &mut App) -> bool {
     let hit_bounds=rect_inflate(cur.bbox,radius.ceil() as i32);
     // Ascenders and descenders can extend well beyond a flat scratch. Still reject long
     // strokes that run out of this local word-sized region.
-    let xpad=(mm_to_px(4.0,dpi)/s.zoom).ceil() as i32;
+    // Upright/diagonal scrubs need room for the width of the letter they cross.
+    let xpad=(mm_to_px(if cur.bbox.h as f32 > cur.bbox.w as f32 * 0.6 {6.0} else {4.0},dpi)/s.zoom).ceil() as i32;
     let ypad=(mm_to_px(6.0,dpi)/s.zoom).ceil() as i32;
     let bounds=Rect{x:cur.bbox.x-xpad,y:cur.bbox.y-ypad,w:cur.bbox.w+2*xpad,h:cur.bbox.h+2*ypad};
     let mut ids=Vec::new();
@@ -5676,7 +5695,18 @@ fn scratch_zigzag_rejects_lines_and_slow_writing() {
     let hairpin=[(0.,0.),(10.,1.),(20.,2.),(15.,3.),(10.,4.),(5.,5.),(0.,6.)];
     assert!(!scratch_zigzag(&mk(&hairpin,40),1.0));
     let vertical=[(0.,0.),(1.,10.),(2.,20.),(3.,10.),(4.,0.),(5.,10.),(6.,20.)];
-    assert!(!scratch_zigzag(&mk(&vertical,40),1.0));
+    assert!(scratch_zigzag(&mk(&vertical,40),1.0));
+    // Rotating a valid scratch in either direction should not change its intent.
+    for degrees in [30.0f32, 45.0, 60.0, 90.0, 120.0, 135.0, 160.0] {
+        let (sin,cos)=degrees.to_radians().sin_cos();
+        let rotated=zig.map(|(x,y)|(x*cos-y*sin,x*sin+y*cos));
+        assert!(scratch_zigzag(&mk(&rotated,40),1.0), "angle {degrees}");
+        assert!(!scratch_zigzag(&mk(&rotated,400),1.0));
+    }
+    let upright_line=[(0.,0.),(0.,3.),(0.,6.),(0.,9.),(0.,12.),(0.,15.),(0.,18.)];
+    assert!(!scratch_zigzag(&mk(&upright_line,40),1.0));
+    let upright_hairpin=hairpin.map(|(x,y)|(y,x));
+    assert!(!scratch_zigzag(&mk(&upright_hairpin,40),1.0));
     let circle=(0..=32).map(|i| {let t=std::f32::consts::TAU*i as f32/32.0; PenSample{x:20.0*t.cos(),y:7.0*t.sin(),t_ms:i*25,..Default::default()}}).collect::<Vec<_>>();
     assert!(!scratch_zigzag(&circle,1.0));
 }
@@ -9481,9 +9511,10 @@ fn tools_tap(a: &mut App) {
             }else{move_panel_to(a,0,ui_px(220.0),RefreshMode::Ui);}
             persist_panel(a);
         }
-        P_CUSTOM_SCRATCH | P_CUSTOM_PALM | P_CUSTOM_CIRCLE => {
+        P_CUSTOM_SCRATCH | P_CUSTOM_PALM | P_CUSTOM_CIRCLE | P_CUSTOM_DOUBLE_TAP => {
             if h.id==P_CUSTOM_SCRATCH {a.settings.scratch_erase=!a.settings.scratch_erase;}
             else if h.id==P_CUSTOM_CIRCLE {a.settings.circle_select=!a.settings.circle_select;}
+            else if h.id==P_CUSTOM_DOUBLE_TAP {a.settings.double_tap_undo=!a.settings.double_tap_undo; ed(a).undo_tap=None;}
             else {a.settings.strict_palm=!a.settings.strict_palm;}
             settings_save(&a.settings);draw_tools(a);
             let r=ed(a).tools_rect;app_invalidate(a,r,RefreshMode::Ui);
@@ -11073,6 +11104,7 @@ pub fn editor_shortcut(a: &mut App, action: i32) -> bool {
 /// centre). A page turn from a touch gesture never adds a page: on the last page it says so, as on the
 /// first.
 pub fn editor_shortcut_at(a: &mut App, action: i32, x: f32, y: f32, src: ActionSrc) -> bool {
+    if let Some(s)=a.ed.as_deref_mut() {s.undo_tap=None;}
     let r = editor_shortcut_in(a, action, x, y, src);
     lm_check_menus(a);
     touch_context(a);
@@ -12111,6 +12143,7 @@ fn landscape_panel_slot(a: &App, left: bool) -> Option<i32> {
 }
 
 pub fn editor_enter(a: &mut App) {
+    ed(a).undo_tap=None;
     fs_abort_view(a, FsAbortView::Screen);
     let s = ed(a);
     if s.page_canvas.px.is_empty() && canvas_init(&mut s.page_canvas, s.pgw, s.pgh) != 0 {
@@ -12388,6 +12421,7 @@ fn pinch(a: &mut App, ev: &InEvent) {
 }
 
 pub fn editor_leave(a: &mut App) {
+    ed(a).undo_tap=None;
     fs_abort_view(a, FsAbortView::Screen);
     // Leaving for pen settings / calibration keeps the notebook open; just persist.
     if ed(a).owner == Owner::Draw {
@@ -13031,11 +13065,64 @@ fn fs_finish_event(a: &mut App, ev: &InEvent) -> bool {
     }
 }
 
+// Two separate short fingertip taps in the same small area. No delayed single tap:
+// a tap on a link, menu or other control is never a candidate for this shortcut.
+fn undo_tap_pair(last: (f32,f32,u32,u32), x: f32, y: f32, down: u32, pid: u32, radius: f32) -> bool {
+    let gap=down.wrapping_sub(last.2);
+    last.3==pid && (35..=350).contains(&gap) && (x-last.0).hypot(y-last.1)<=radius
+}
+
+fn try_double_tap_undo(a: &mut App, ev: &InEvent, press: Press) -> bool {
+    let s=ed_ref(a);
+    let t=fs_time(ev);
+    let duration=t.wrapping_sub(s.undo_tap_down);
+    let (x,y)=(press.x0,press.y0);
+    let radius=mm_to_px(8.0,a.dpi);
+    let pen_recent=s.pen_left!=0 && ev.t_ms.wrapping_sub(s.pen_left)<FHOLD_PEN_MS;
+    let valid=a.settings.double_tap_undo && !a.asleep && !s.pen_near && !pen_recent && !s.link_spoiled
+        && !press.moved && duration<=250 && ev.value & (TOUCH_F_BROAD | TOUCH_F_CANCEL)==0
+        && s.lm.state==LmState::Off && s.sel.state==SelState::Off && !sheet_open(s) && !s.add_kb.open
+        && y>=status_reserved(a) as f32 && rect_contains(page_on_screen(a),x as i32,y as i32)
+        && s.open_page().is_some_and(|p| !p.readonly)
+        && !link_under(a,x,y,&mut NavLink::default()) && doc_link_under(a,x,y).is_none() && web_link_under(a,x,y).is_none();
+    if !valid {ed(a).undo_tap=None;return false;}
+    let pid=s.open_pid();
+    let down=s.undo_tap_down;
+    let s=ed(a);
+    if s.undo_tap.take().is_some_and(|last| undo_tap_pair(last,x,y,down,pid,radius)) {
+        undo_redo(a,true);
+        return true;
+    }
+    s.undo_tap=Some((x,y,t,pid));
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn custom_double_tap_undo_pair() {
+    let last=(100.0,100.0,1000,7);
+    assert!(undo_tap_pair(last,103.0,104.0,1150,7,8.0));
+    assert!(!undo_tap_pair(last,103.0,104.0,1010,7,8.0));
+    assert!(!undo_tap_pair(last,103.0,104.0,1351,7,8.0));
+    assert!(!undo_tap_pair(last,109.0,100.0,1150,7,8.0));
+    assert!(!undo_tap_pair(last,100.0,100.0,1150,8,8.0));
+    assert!(undo_tap_pair((100.0,100.0,u32::MAX-50,7),100.0,100.0,50,7,8.0));
+}
+
 pub fn editor_event(a: &mut App, ev: &InEvent) {
+    // Any pen, pinch, key, cancel, or other action breaks the tap pair.
+    if !matches!(ev.type_, InType::TouchDown | InType::TouchMove | InType::TouchUp)
+        || touch_cancelled(ev) || (matches!(ev.type_, InType::TouchDown | InType::TouchMove | InType::TouchUp) && ev.value & TOUCH_F_BROAD != 0) {
+        if let Some(s)=a.ed.as_deref_mut() {s.undo_tap=None;}
+    }
     if crate::library::library_settings_active(a) {
+        if let Some(s)=a.ed.as_deref_mut() {s.undo_tap=None;}
         crate::library::library_event(a,ev);touch_context(a);return;
     }
     if !pb_input(a, ev) { editor_event_in(a, ev); }
+    if matches!(ev.type_,InType::TouchDown | InType::TouchMove) {
+        if let Some(s)=a.ed.as_deref_mut() {if s.owner!=Owner::Link {s.undo_tap=None;}}
+    }
     lm_check_menus(a);
     touch_context(a);
 }
@@ -13460,6 +13547,7 @@ fn editor_event_in(a: &mut App, ev: &InEvent) {
             s.owner = Owner::Link;
             press_begin(&mut s.link_press, ev.x, ev.y, ev.t_ms);
             s.link_down_at = now_ms();
+            s.undo_tap_down = fs_time(ev);
             s.link_held = false;
             s.link_quiet = quiet;
             let pen_recent = s.pen_left != 0 && ev.t_ms.wrapping_sub(s.pen_left) < FHOLD_PEN_MS;
@@ -13623,10 +13711,14 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
             let slop = mm_to_px(TAP_SLOP_MM, a.dpi);
             let rolled = (lp.x - x0).abs() > slop || (lp.y - y0).abs() > slop;
             if touch_cancelled(ev) || fs_finish_event(a, ev) || ed_ref(a).link_quiet || corner_tap(false) {
+                ed(a).undo_tap=None;
                 return;
             }
             if !ed_ref(a).link_held && !rolled {
+                if try_double_tap_undo(a, ev, lp) {return;}
                 link_follow(a, x0, y0);
+            } else {
+                ed(a).undo_tap=None;
             }
         }
         Owner::Find => {
@@ -19978,6 +20070,38 @@ mod tests {
     fn undo_depth(a: &mut App) -> usize {
         let h = ed(a).cur_hist().unwrap();
         ed_ref(a).hist[h].h.undo.len()
+    }
+
+    #[test]
+    fn custom_double_tap_undo_editor() {
+        let root=fhold_root("double-tap-undo");
+        let mut a=fshape_app();
+        sel_word(&mut a,400.0,600.0);
+        {
+            let s=ed(&mut a);
+            let h=s.cur_hist().unwrap();
+            let ip=s.page_ix().unwrap();
+            let (hh,page)=hist_page(&mut s.hist,h,ip);
+            history_push_add(hh,1,&page.strokes[1]);
+        }
+        let tap=|a:&mut App,t:u32| {
+            fshape_event(a,InType::TouchDown,700.0,1000.0,t);
+            fshape_event(a,InType::TouchUp,700.0,1000.0,t+60);
+        };
+        // Disabled by default; two taps are still two ordinary taps.
+        tap(&mut a,1000);tap(&mut a,1150);
+        assert_eq!(undo_depth(&mut a),1);
+        a.settings.double_tap_undo=true;
+        tap(&mut a,2000);
+        assert_eq!(undo_depth(&mut a),1);
+        // An intervening broad contact cancels the first tap.
+        editor_event(&mut a,&InEvent{type_:InType::TouchDown,x:700.0,y:1000.0,t_ms:2150,k_ms:2150,value:TOUCH_F_BROAD,..Default::default()});
+        editor_event(&mut a,&InEvent{type_:InType::TouchUp,x:700.0,y:1000.0,t_ms:2210,k_ms:2210,value:TOUCH_F_BROAD,..Default::default()});
+        assert_eq!(undo_depth(&mut a),1);
+        tap(&mut a,3000);tap(&mut a,3150);
+        assert_eq!(undo_depth(&mut a),0);
+        assert_eq!(ed_ref(&a).open_page().unwrap().strokes.len(),1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Whether Select's bar is on the screen: laid out, and ink in its rect.

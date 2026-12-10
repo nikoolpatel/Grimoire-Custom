@@ -61,6 +61,7 @@ jobs:
           export PATH="$RUST_BIN:$PATH"
           cargo test --locked --lib scratch_zigzag_rejects_lines_and_slow_writing
           cargo test --locked --lib custom_circle_gesture_geometry
+          cargo test --locked --lib custom_double_tap_undo
           cargo test --locked --test test_touchgest
           cargo test --locked --test test_store
       - name: Build Kindle launcher

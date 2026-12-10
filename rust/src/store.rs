@@ -77,6 +77,7 @@ pub struct Settings {
     pub scratch_erase: bool,
     pub circle_select: bool,
     pub strict_palm: bool,
+    pub double_tap_undo: bool,
     /// holding the pen button: 0 nothing, 1 eraser, 2 highlighter,
     /// 3 white ink with the pen's own drawing tool
     pub side_button: i32,
@@ -5338,6 +5339,7 @@ fn settings_cb(s: &mut Settings, k: &[u8], v: &[u8]) -> bool {
         b"scratch_erase" => s.scratch_erase = keep_bool("scratch_erase", v),
         b"circle_select" => s.circle_select = keep_bool("circle_select", v),
         b"strict_palm" => s.strict_palm = keep_bool("strict_palm", v),
+        b"double_tap_undo" => s.double_tap_undo = keep_bool("double_tap_undo", v),
         b"side_button" => s.side_button = keep_int("side_button", v, 0, 3),
         b"mirror_pdf" => s.mirror_pdf = keep_bool("mirror_pdf", v),
         b"follow_rotation" => s.follow_rotation = keep_bool("follow_rotation", v),
@@ -5768,6 +5770,7 @@ pub fn settings_save(s: &Settings) -> i32 {
     put_int(&mut b, "scratch_erase", s.scratch_erase as i32);
     put_int(&mut b, "circle_select", s.circle_select as i32);
     put_int(&mut b, "strict_palm", s.strict_palm as i32);
+    put_int(&mut b, "double_tap_undo", s.double_tap_undo as i32);
     put_int(&mut b, "side_button", s.side_button);
     put_int(&mut b, "mirror_pdf", s.mirror_pdf as i32);
     put_int(&mut b, "follow_rotation", s.follow_rotation as i32);
