@@ -5560,12 +5560,12 @@ fn shape_hold_tick(a: &mut App, now: u32) {
     show(a, region, RefreshMode::Fast);
 }
 
-// Recognise only a quick horizontal zigzag, not a single crossing line or underline.
+// Recognise a deliberate horizontal scrub, including nearly flat back-and-forth motion.
 // Coordinates are page px; mm_per_px includes the current zoom.
 fn scratch_zigzag(pts: &[PenSample], mm_per_px: f32) -> bool {
-    if pts.len() < 8 || pts.len() > 4096 || !mm_per_px.is_finite() || mm_per_px <= 0.0 { return false; }
+    if pts.len() < 6 || pts.len() > 4096 || !mm_per_px.is_finite() || mm_per_px <= 0.0 { return false; }
     let duration = pts.last().unwrap().t_ms.wrapping_sub(pts[0].t_ms);
-    if !(90..=1500).contains(&duration) { return false; }
+    if !(60..=2500).contains(&duration) { return false; }
     let (mut minx,mut maxx,mut miny,mut maxy)=(pts[0].x,pts[0].x,pts[0].y,pts[0].y);
     let mut travel=0.0f32;
     for p in pts {
@@ -5573,9 +5573,9 @@ fn scratch_zigzag(pts: &[PenSample], mm_per_px: f32) -> bool {
         minx=minx.min(p.x); maxx=maxx.max(p.x); miny=miny.min(p.y); maxy=maxy.max(p.y);
     }
     let w=(maxx-minx)*mm_per_px; let h=(maxy-miny)*mm_per_px;
-    if !(10.0..=80.0).contains(&w) || !(1.0..=12.0).contains(&h) || w < 2.0*h {return false;}
-    // Hysteresis: small hand tremors do not count as turns.
-    let leg=(w*0.35).max(4.0)/mm_per_px;
+    if !(8.0..=120.0).contains(&w) || h > 24.0 || h > w*0.8 { return false; }
+    // A reversal must cover a substantial fraction of the width; tiny wiggles don't count.
+    let leg=(w*0.25).max(2.5)/mm_per_px;
     let mut extreme=pts[0].x;
     let mut dir=0i32;
     let mut turns=0;
@@ -5588,7 +5588,8 @@ fn scratch_zigzag(pts: &[PenSample], mm_per_px: f32) -> bool {
             if x>extreme {extreme=x;} else if extreme-x>=leg {turns+=1;dir=-1;extreme=x;}
         } else if x<extreme {extreme=x;} else if x-extreme>=leg {turns+=1;dir=1;extreme=x;}
     }
-    turns>=3 && travel>=3.0*w
+    // Allow three strong passes across a word; smaller scratches still need four.
+    (turns>=3 && travel>=2.8*w) || (w>=14.0 && turns>=2 && travel>=2.6*w)
 }
 
 // Commit one whole-stroke erase action without recording the scratch as ink.
@@ -5599,22 +5600,28 @@ fn try_scratch_erase(a: &mut App) -> bool {
     let s=ed_ref(a);
     if s.sh.preview.is_some() || s.sel.state != SelState::Off {return false;}
     let Some(cur)=s.cur.as_ref() else {return false;};
-    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER || !scratch_zigzag(&cur.pts,s.zoom*25.4/dpi) {return false;}
+    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER || !scratch_zigzag(&cur.pts,s.zoom*25.4/dpi)
+        || circle_gesture(&cur.pts,s.zoom*25.4/dpi).is_some() {return false;}
     let Some(ip)=s.page_ix() else {return false;};
     let Some(page)=s.open_page() else {return false;};
     if page.readonly {return false;}
     if page.strokes.len()>20_000 {return false;}
     let pid=s.open_pid();
     let mut dirty=cur.bbox;
-    let radius=mm_to_px(0.8,dpi)/s.zoom;
-    let bounds=rect_inflate(cur.bbox,(mm_to_px(3.0,dpi)/s.zoom).ceil() as i32);
+    let radius=mm_to_px(1.6,dpi)/s.zoom;
+    let hit_bounds=rect_inflate(cur.bbox,radius.ceil() as i32);
+    // Ascenders and descenders can extend well beyond a flat scratch. Still reject long
+    // strokes that run out of this local word-sized region.
+    let xpad=(mm_to_px(4.0,dpi)/s.zoom).ceil() as i32;
+    let ypad=(mm_to_px(6.0,dpi)/s.zoom).ceil() as i32;
+    let bounds=Rect{x:cur.bbox.x-xpad,y:cur.bbox.y-ypad,w:cur.bbox.w+2*xpad,h:cur.bbox.h+2*ypad};
     let mut ids=Vec::new();
     for (i,st) in page.strokes.iter().enumerate() {
         // Reject strokes extending outside the scribbled word's vicinity (rules, drawings,
         // neighbouring long strokes), and strokes potentially covered by precise erasures.
         if !stroke_is_ink(st) || st.tool==TOOL_HIGHLIGHTER
             || s.nav.links.iter().any(|l|l.pid==pid && (l.seed==st.seed || (l.has_area && rect_overlaps(l.area,st.bbox))))
-            || !rect_overlaps(st.bbox,cur.bbox)
+            || !rect_overlaps(st.bbox,hit_bounds)
             || st.bbox.x<bounds.x || st.bbox.y<bounds.y
             || st.bbox.x+st.bbox.w>bounds.x+bounds.w || st.bbox.y+st.bbox.h>bounds.y+bounds.h
             || page.strokes[i+1..].iter().any(|later|stroke_is_erase(later)&&rect_overlaps(later.bbox,st.bbox)) {continue;}
@@ -5654,38 +5661,61 @@ fn scratch_zigzag_rejects_lines_and_slow_writing() {
     let mk=|xy:&[(f32,f32)],dt:u32|xy.iter().enumerate().map(|(i,&(x,y))|PenSample{x,y,t_ms:i as u32*dt,..Default::default()}).collect::<Vec<_>>();
     let zig=[(0.,0.),(10.,1.),(20.,2.),(10.,3.),(0.,4.),(10.,5.),(20.,6.),(10.,7.),(0.,8.)];
     assert!(scratch_zigzag(&mk(&zig,40),1.0));
-    assert!(!scratch_zigzag(&mk(&zig,250),1.0));
+    assert!(!scratch_zigzag(&mk(&zig,400),1.0));
     let line=[(0.,0.),(3.,0.),(6.,0.),(9.,0.),(12.,0.),(15.,0.),(18.,0.),(21.,0.)];
     assert!(!scratch_zigzag(&mk(&line,40),1.0));
     let small=[(0.,0.),(2.,1.),(4.,2.),(2.,3.),(0.,4.),(2.,5.),(4.,6.),(2.,7.),(0.,8.)];
     assert!(!scratch_zigzag(&mk(&small,40),1.0));
+    // Flat scrub and broader, slower scribble (both rejected by the original gates).
+    let flat=[(0.,0.),(10.,0.),(20.,0.),(10.,0.),(0.,0.),(10.,0.),(20.,0.),(10.,0.),(0.,0.)];
+    assert!(scratch_zigzag(&mk(&flat,40),1.0));
+    let tall=[(0.,0.),(18.,3.),(36.,6.),(18.,9.),(0.,12.),(18.,15.),(36.,18.),(18.,20.),(0.,22.)];
+    assert!(scratch_zigzag(&mk(&tall,250),1.0));
+    let three=[(0.,0.),(10.,1.),(20.,2.),(10.,3.),(0.,4.),(10.,5.),(20.,6.)];
+    assert!(scratch_zigzag(&mk(&three,100),1.0));
+    let hairpin=[(0.,0.),(10.,1.),(20.,2.),(15.,3.),(10.,4.),(5.,5.),(0.,6.)];
+    assert!(!scratch_zigzag(&mk(&hairpin,40),1.0));
+    let vertical=[(0.,0.),(1.,10.),(2.,20.),(3.,10.),(4.,0.),(5.,10.),(6.,20.)];
+    assert!(!scratch_zigzag(&mk(&vertical,40),1.0));
+    let circle=(0..=32).map(|i| {let t=std::f32::consts::TAU*i as f32/32.0; PenSample{x:20.0*t.cos(),y:7.0*t.sin(),t_ms:i*25,..Default::default()}}).collect::<Vec<_>>();
+    assert!(!scratch_zigzag(&circle,1.0));
 }
 
-// An intentional single closed loop, not an underline, normal letter or backtracking scratch.
-fn circle_gesture(pts: &[PenSample], mm_per_px: f32) -> bool {
-    if pts.len()<12 || pts.len()>4096 || !mm_per_px.is_finite() || mm_per_px<=0.0 {return false;}
-    let duration=pts.last().unwrap().t_ms.wrapping_sub(pts[0].t_ms);
-    if !(180..=3500).contains(&duration) {return false;}
-    let (mut x0,mut y0,mut x1,mut y1)=(pts[0].x,pts[0].y,pts[0].x,pts[0].y);
-    for p in pts {
-        if !p.x.is_finite() || !p.y.is_finite() {return false;}
-        x0=x0.min(p.x);y0=y0.min(p.y);x1=x1.max(p.x);y1=y1.max(p.y);
-    }
-    let (w,h)=((x1-x0)*mm_per_px,(y1-y0)*mm_per_px);
-    if w<9.0 || h<5.0 || w>200.0 || h>200.0 {return false;}
-    let last=pts.last().unwrap();
-    let gap=(last.x-pts[0].x).hypot(last.y-pts[0].y)*mm_per_px;
-    if gap>(w.min(h)*0.45).min(6.0) {return false;}
+// Find the end of a single intentional loop, even if the pen continues a short way past
+// its closure. The returned prefix is also the lasso: the trailing ink cannot select a neighbour.
+// All distances are physical screen millimetres, so zoom does not change the thresholds.
+fn circle_gesture(pts: &[PenSample], mm_per_px: f32) -> Option<usize> {
+    if pts.len()<12 || pts.len()>4096 || !mm_per_px.is_finite() || mm_per_px<=0.0 {return None;}
+    let duration=pts.last()?.t_ms.wrapping_sub(pts[0].t_ms);
+    if !(180..=4500).contains(&duration) || pts.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {return None;}
+    let origin=pts[0];
+    let total: f32=pts.windows(2).map(|p| (p[1].x-p[0].x).hypot(p[1].y-p[0].y)*mm_per_px).sum();
+    if !total.is_finite() {return None;}
+    let (mut x0,mut y0,mut x1,mut y1)=(origin.x,origin.y,origin.x,origin.y);
     let mut area=0.0f32;
     let mut travel=0.0f32;
-    for i in 0..pts.len() {
-        let a=pts[i];let b=pts[(i+1)%pts.len()];
-        area+=(a.x-x0)*(b.y-y0)-(b.x-x0)*(a.y-y0);
-        travel+=(a.x-b.x).hypot(a.y-b.y)*mm_per_px;
+    let mut best:Option<(usize,f32)>=None;
+    for (i,p) in pts.iter().enumerate().skip(1) {
+        let prev=pts[i-1];
+        x0=x0.min(p.x);y0=y0.min(p.y);x1=x1.max(p.x);y1=y1.max(p.y);
+        // Translate to the start; the implicit closing edge contributes zero signed area.
+        area+=(prev.x-origin.x)*(p.y-origin.y)-(p.x-origin.x)*(prev.y-origin.y);
+        travel+=(prev.x-p.x).hypot(prev.y-p.y)*mm_per_px;
+        let elapsed=p.t_ms.wrapping_sub(origin.t_ms);
+        if i+1<12 || !(180..=3500).contains(&elapsed) {continue;}
+        let (w,h)=((x1-x0)*mm_per_px,(y1-y0)*mm_per_px);
+        if w<9.0 || h<5.0 || w>200.0 || h>200.0 {continue;}
+        let gap=(p.x-origin.x).hypot(p.y-origin.y)*mm_per_px;
+        if gap>(w.min(h)*0.45).min(6.0) {continue;}
+        let ratio=area.abs()*mm_per_px*mm_per_px/(2.0*w*h);
+        if !(0.48..=1.15).contains(&ratio) || travel+gap>=3.1*(w+h) {continue;}
+        // A short overshoot or exit tail is natural; a second full loop or long continuation
+        // is not a single circle gesture. No need to draw an exact closing endpoint.
+        if (total-travel).max(0.0)>(travel*0.45).min(45.0) {continue;}
+        // Prefer the closest actual return to the start. On a tie, keep the earlier closure.
+        if best.is_none_or(|(_,old_gap)| gap<old_gap) {best=Some((i+1,gap));}
     }
-    let ratio=area.abs()*mm_per_px*mm_per_px/(2.0*w*h);
-    // An oval is about 0.785; doubled-back strokes have very little signed area.
-    (0.48..=1.15).contains(&ratio) && travel<3.1*(w+h)
+    best.map(|(n,_)|n)
 }
 
 fn try_circle_select(a: &mut App) -> bool {
@@ -5693,8 +5723,9 @@ fn try_circle_select(a: &mut App) -> bool {
     let s=ed_ref(a);
     if s.sel.state!=SelState::Off || s.sh.preview.is_some() {return false;}
     let Some(cur)=s.cur.as_ref() else {return false;};
-    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER || !circle_gesture(&cur.pts,s.zoom*25.4/a.dpi) {return false;}
-    select::select_ink_loop(a)
+    if stroke_is_erase(cur) || cur.tool==TOOL_HIGHLIGHTER {return false;}
+    let Some(loop_len)=circle_gesture(&cur.pts,s.zoom*25.4/a.dpi) else {return false;};
+    select::select_ink_loop(a,loop_len)
 }
 
 #[cfg(test)]
@@ -5705,11 +5736,29 @@ fn custom_circle_gesture_geometry() {
         PenSample{x:rx*t.cos(),y:ry*t.sin(),t_ms:i*25,..Default::default()}
     }).collect::<Vec<_>>();
     let tau=std::f32::consts::TAU;
-    assert!(circle_gesture(&mk(tau,20.0,6.0),1.0));
-    assert!(circle_gesture(&mk(-tau,20.0,6.0),1.0));
-    assert!(!circle_gesture(&mk(tau*0.7,20.0,6.0),1.0));
-    assert!(!circle_gesture(&mk(tau,2.0,3.0),1.0));
-    assert!(!circle_gesture(&mk(tau*2.0,20.0,6.0),1.0));
+    assert_eq!(circle_gesture(&mk(tau,20.0,6.0),1.0),Some(33));
+    assert_eq!(circle_gesture(&mk(-tau,20.0,6.0),1.0),Some(33));
+    assert!(circle_gesture(&mk(tau*0.7,20.0,6.0),1.0).is_none());
+    assert!(circle_gesture(&mk(tau,2.0,3.0),1.0).is_none());
+    assert!(circle_gesture(&mk(tau*2.0,20.0,6.0),1.0).is_none());
+    // The pen closes the oval, then exits towards a neighbouring word.
+    for direction in [1.0,-1.0] {
+        let mut tailed=mk(direction*tau,20.0,6.0);
+        for i in 1..=8 {
+            tailed.push(PenSample{x:20.0+i as f32*2.0,y:i as f32*0.7,t_ms:800+i*25,..Default::default()});
+        }
+        assert_eq!(circle_gesture(&tailed,1.0),Some(33));
+        // An arbitrarily long continuation is still normal handwriting, not a lasso.
+        tailed.push(PenSample{x:150.0,y:0.0,t_ms:1100,..Default::default()});
+        assert!(circle_gesture(&tailed,1.0).is_none());
+    }
+    let overshoot=mk(tau*1.18,20.0,6.0);
+    let n=circle_gesture(&overshoot,1.0).expect("slightly overlapping loop");
+    assert!(n>=25 && n<overshoot.len());
+    let almost=mk(tau*0.97,20.0,6.0);
+    assert!(circle_gesture(&almost,1.0).is_some());
+    let scratch=(0..=16).map(|i| PenSample{x:if i%2==0 {0.0}else{20.0},y:i as f32*0.3,t_ms:i*25,..Default::default()}).collect::<Vec<_>>();
+    assert!(circle_gesture(&scratch,1.0).is_none());
 }
 
 // A stroke ends: draw_end_stroke keeps it (an undo step), and that step keeps the tiles it changed.
@@ -13476,7 +13525,7 @@ fn owner_pointer(a: &mut App, ph: i32, ev: &InEvent, pen: bool) {
         Owner::Draw => {
             if ph == 1 {
                 draw_sample(a, ev);
-            } else if !(pen && ev.type_ == InType::PenUp && (try_scratch_erase(a) || try_circle_select(a))) {
+            } else if !(pen && ev.type_ == InType::PenUp && (try_circle_select(a) || try_scratch_erase(a))) {
                 draw_end(a);
             }
         }

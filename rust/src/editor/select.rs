@@ -1580,13 +1580,14 @@ fn visible_key(p: &Page) -> (usize, StrokeId) {
 
 /// Turn a completed ordinary pen loop into a temporary whole-stroke selection, only when
 /// visible existing ink is enclosed. The loop itself is not committed to the notebook.
-pub(super) fn select_ink_loop(a: &mut App) -> bool {
+pub(super) fn select_ink_loop(a: &mut App, loop_len: usize) -> bool {
     let dpi=a.dpi;
     let s=ed_ref(a);
     let Some(cur)=s.cur.as_ref() else {return false;};
     let Some(page)=s.open_page() else {return false;};
     if page.readonly || page.strokes.len()>20_000 {return false;}
-    let pts:Vec<(f32,f32)>=cur.pts.iter().map(|p|(p.x,p.y)).collect();
+    let Some(loop_pts)=cur.pts.get(..loop_len) else {return false;};
+    let pts:Vec<(f32,f32)>=loop_pts.iter().map(|p|(p.x,p.y)).collect();
     let Some(l)=Lasso::new(&pts) else {return false;};
     let pid=s.open_pid();
     let page_links:Vec<NavLink>=s.nav.links.iter().filter(|link|link.pid==pid).copied().collect();
