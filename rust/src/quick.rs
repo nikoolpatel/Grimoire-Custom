@@ -19,6 +19,9 @@ const Q_SETTINGS: i32 = 3;
 const Q_ROTATE: i32 = 4;
 const Q_AUTO: i32 = 5;
 const Q_CLOSE: i32 = 6;
+const Q_EXIT: i32 = 7;
+const Q_EXIT_CONFIRM: i32 = 8;
+const Q_EXIT_CANCEL: i32 = 9;
 
 /// The quick settings panel and the finger pulling it down.
 #[derive(Default)]
@@ -35,6 +38,7 @@ pub struct Quick {
     /// the Kindle's own auto brightness: 1 on, 0 off, -1 where there is no sensor
     auto: i32,
     pressed: Option<Rect>,
+    exit_pending: bool,
     /// a finger that came down in the top strip, and has not pulled far enough yet
     tracking: bool,
     /// the pixels the panel covers for the present under way
@@ -48,6 +52,8 @@ struct QuickLayout {
     buttons: [(i32, Rect); 3],
     bright: Rect,
     warm: Rect,
+    exit: Rect,
+    confirm_exit: Rect,
 }
 
 /// The top strip a pull starts in: the bar where it is drawn, and the same system strip when the
@@ -76,7 +82,8 @@ fn quick_layout(a: &App) -> QuickLayout {
     let slider_h = ui_px(112.0);
     let slider_gap = ui_px(18.0);
     let bottom_pad = ui_px(30.0);
-    let h = (top_pad + title_h + title_gap + button_h + button_gap + slider_h * 2 + slider_gap + bottom_pad)
+    let exit_gap = ui_px(18.0);
+    let h = (top_pad + title_h + title_gap + button_h + button_gap + slider_h * 2 + slider_gap + exit_gap + button_h + bottom_pad)
         .min((a.h - top).max(1));
     let rect = Rect::new(0, top, a.w, h);
     let title_y = top + top_pad;
@@ -94,7 +101,11 @@ fn quick_layout(a: &App) -> QuickLayout {
     let sy = by + button_h + button_gap;
     let bright = Rect::new(m, sy, (a.w - 2 * m).max(0), slider_h);
     let warm = Rect::new(m, sy + slider_h + slider_gap, (a.w - 2 * m).max(0), slider_h);
-    QuickLayout { rect, title, close, buttons, bright, warm }
+    let exit_y = warm.y + warm.h + exit_gap;
+    let exit = Rect::new(a.w - m - bw, exit_y, bw, button_h);
+    // Confirmation is on the opposite side, so a repeated tap on Exit cancels instead.
+    let confirm_exit = Rect::new(m, exit_y, bw, button_h);
+    QuickLayout { rect, title, close, buttons, bright, warm, exit, confirm_exit }
 }
 
 fn quick_slider(value: i32, label: &'static str, row: Rect) -> Slider {
@@ -116,13 +127,21 @@ fn quick_draw(a: &mut App) {
     }
     hits_add(&mut hits, lay.bright, Q_BRIGHT, 0);
     hits_add(&mut hits, lay.warm, Q_WARM, 0);
+    let exit_pending = a.quick.exit_pending;
+    if exit_pending {
+        hits_add(&mut hits, lay.confirm_exit, Q_EXIT_CONFIRM, 0);
+        hits_add(&mut hits, lay.exit, Q_EXIT_CANCEL, 0);
+    } else {
+        hits_add(&mut hits, lay.exit, Q_EXIT, 0);
+    }
     canvas_fill(&mut a.screen, lay.rect, 255);
     canvas_fill(
         &mut a.screen,
         Rect::new(lay.rect.x, lay.rect.y + lay.rect.h - ui_px(2.0), lay.rect.w, ui_px(2.0)),
         0,
     );
-    crate::globalui::gui_page_title(&mut a.screen, lay.title, tr("Quick settings"));
+    let title = if exit_pending { tr("Exit Grimoire?") } else { tr("Quick settings") };
+    crate::globalui::gui_page_title(&mut a.screen, lay.title, title);
     crate::globalui::gui_icon_button(&mut a.screen, lay.close, IconKind::Close, ButtonStyle::Plain);
     let labels = [tr("Settings"), tr("Rotation lock"), tr("Auto brightness")];
     let icons = [IconKind::Gear, IconKind::Collapse, IconKind::Brightness];
@@ -136,6 +155,12 @@ fn quick_draw(a: &mut App) {
         let mut text = String::new();
         csnprintf!(&mut text, 16, "%d", value.max(0));
         ui_slider_draw(&mut a.screen, &s, Some(&text));
+    }
+    if exit_pending {
+        crate::globalui::gui_button(&mut a.screen, lay.confirm_exit, IconKind::Exit, tr("Yes"), ButtonStyle::Selected);
+        crate::globalui::gui_button(&mut a.screen, lay.exit, IconKind::Close, tr("Cancel"), ButtonStyle::Plain);
+    } else {
+        crate::globalui::gui_button(&mut a.screen, lay.exit, IconKind::Exit, tr("Exit"), ButtonStyle::Plain);
     }
     if let Some(r) = pressed {
         canvas_invert(&mut a.screen, r);
@@ -166,6 +191,7 @@ pub fn quick_close(a: &mut App) {
     let r = a.quick.rect;
     canvas_free(&mut a.quick.under);
     a.quick.open = false;
+    a.quick.exit_pending = false;
     a.quick.tracking = false;
     a.quick.press.down = false;
     a.quick.active = 0;
@@ -181,6 +207,7 @@ pub fn quick_close_silent(a: &mut App) {
     }
     canvas_free(&mut a.quick.under);
     a.quick.open = false;
+    a.quick.exit_pending = false;
     a.quick.tracking = false;
     a.quick.press.down = false;
     a.quick.active = 0;
@@ -262,6 +289,19 @@ fn quick_tap(a: &mut App, id: i32) {
             app_invalidate(a, rect, RefreshMode::Ui);
         }
         Q_CLOSE => quick_close(a),
+        Q_EXIT => {
+            a.quick.exit_pending = true;
+            app_invalidate(a, a.quick.rect, RefreshMode::Ui);
+        }
+        Q_EXIT_CANCEL => {
+            a.quick.exit_pending = false;
+            app_invalidate(a, a.quick.rect, RefreshMode::Ui);
+        }
+        Q_EXIT_CONFIRM if a.quick.exit_pending => {
+            quick_close(a);
+            // Use the normal shutdown path, which saves the open notebook.
+            a.running = false;
+        }
         _ => {}
     }
 }
@@ -341,6 +381,9 @@ fn quick_pointer(a: &mut App, ph: i32, ev: &InEvent) {
     }
     if tap {
         if let Some(h) = hit {
+            if matches!(h.id, Q_EXIT | Q_EXIT_CONFIRM | Q_EXIT_CANCEL) {
+                a.quick.press.down = false;
+            }
             quick_tap(a, h.id);
         }
     }
@@ -441,6 +484,9 @@ pub fn control_point(a: &mut App, name: &str) -> Option<(f32, f32)> {
         "rotate" => Q_ROTATE,
         "auto" => Q_AUTO,
         "close" => Q_CLOSE,
+        "exit" => Q_EXIT,
+        "exit-confirm" => Q_EXIT_CONFIRM,
+        "exit-cancel" => Q_EXIT_CANCEL,
         _ => return None,
     };
     a.quick.hits.h.iter().find(|h| h.id == id).map(|h| ((h.r.x + h.r.w / 2) as f32, (h.r.y + h.r.h / 2) as f32))
